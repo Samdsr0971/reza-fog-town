@@ -1,0 +1,1 @@
+{"Category":"Games","Description":"Fog Town - an original foggy-town psychological horror game by Samdsr0971. Inspired by the genre, no third-party game assets.","EngineAssociation":"5.3","FileVersion":3,"Modules":[{"LoadingPhase":"Default","Name":"FogTown","Type":"Runtime"}],"Plugins":[{"Enabled":true,"Name":"PythonScriptPlugin"}]}
