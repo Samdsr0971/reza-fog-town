@@ -1,22 +1,16 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "FogTownStrings.h"
 #include "GameFramework/Actor.h"
 #include "FogTownPickup.generated.h"
 
-class UStaticMeshComponent;
-class UPointLightComponent;
 class AFogTownCharacter;
+class UPointLightComponent;
+class UStaticMeshComponent;
 
-UENUM()
-enum class EFogPickupType : uint8
-{
-    Note,
-    Flashlight,
-    StageItem,
-    Truth
-};
-
+// A glowing pickup: flashlight, pistol, ammo, a key, the truth, or a
+// story note. All shown text is localized through EFogString keys.
 UCLASS()
 class FOGTOWN_API AFogTownPickup : public AActor
 {
@@ -24,33 +18,26 @@ class FOGTOWN_API AFogTownPickup : public AActor
 
 public:
     AFogTownPickup();
+
     virtual void Tick(float DeltaTime) override;
+
+    void Configure(const FString& InItemId, EFogString InMessageKey);
+    void ConfigureNote(EFogString InTitleKey, EFogString InBodyKey);
+    void ConfigureAmmo(int32 InAmount);
     void Collect(AFogTownCharacter* Player);
-    void SetGlowColor(const FLinearColor& Color);
-
-    UPROPERTY(EditAnywhere, Category = "FogTown")
-    EFogPickupType Type = EFogPickupType::Note;
-
-    // Inventory id granted on collect, e.g. "ClinicKey". Empty for notes.
-    UPROPERTY(EditAnywhere, Category = "FogTown")
-    FString ItemId;
-
-    UPROPERTY(EditAnywhere, Category = "FogTown")
-    FString Title = TEXT("Torn note");
-
-    UPROPERTY(EditAnywhere, Category = "FogTown")
-    FString Body = TEXT("The fog came back. Do not follow the streetlights.");
-
-    UPROPERTY(EditAnywhere, Category = "FogTown")
-    FString CollectMessage;
 
 protected:
     UPROPERTY(VisibleAnywhere, Category = "FogTown")
-    UStaticMeshComponent* Mesh;
+    UStaticMeshComponent* PickupMesh;
 
     UPROPERTY(VisibleAnywhere, Category = "FogTown")
-    UPointLightComponent* Glow;
+    UPointLightComponent* GlowLight;
 
-    float BaseZ = 0.0f;
-    bool bCollected = false;
+    FString ItemId;
+    EFogString MessageKey = EFogString::MsgTruth;
+    EFogString NoteTitleKey = EFogString::Note1Title;
+    EFogString NoteBodyKey = EFogString::Note1Body;
+    bool bIsNote = false;
+    int32 AmmoAmount = 0;
+    float BobPhase = 0.0f;
 };

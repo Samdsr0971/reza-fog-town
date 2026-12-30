@@ -13,7 +13,9 @@ public class FogTown : ModuleRules
             "Engine",
             "InputCore",
             "AIModule",
-            "NavigationSystem"
+            "NavigationSystem",
+            "Slate",
+            "SlateCore"
         });
     }
 }

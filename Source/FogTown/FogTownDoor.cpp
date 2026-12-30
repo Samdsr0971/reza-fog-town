@@ -1,62 +1,64 @@
 #include "FogTownDoor.h"
 #include "Components/StaticMeshComponent.h"
+#include "FogTownAudio.h"
 #include "FogTownCharacter.h"
 #include "UObject/ConstructorHelpers.h"
 
 AFogTownDoor::AFogTownDoor()
 {
-    PrimaryActorTick.bCanEverTick = true;
-    RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+    PrimaryActorTick.bCanEverTick = false;
 
-    Mesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Mesh"));
-    Mesh->SetupAttachment(RootComponent);
-    Mesh->SetCollisionProfileName(TEXT("BlockAll"));
+    DoorMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("DoorMesh"));
+    RootComponent = DoorMesh;
     static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
-    if (Cube.Succeeded()) { Mesh->SetStaticMesh(Cube.Object); }
-    ApplyScale();
+    if (Cube.Succeeded()) { DoorMesh->SetStaticMesh(Cube.Object); }
+    DoorMesh->SetCollisionProfileName(TEXT("BlockAll"));
+    DoorMesh->SetCastShadow(false);
 }
 
-void AFogTownDoor::ApplyScale()
+void AFogTownDoor::Configure(const FString& InRequiredItem, EFogString InLockedKey,
+    EFogString InOpenedKey, int32 InAdvanceToStage, bool bInHotelDoor, bool bInShrine)
 {
-    if (!Mesh) { return; }
-    Mesh->SetRelativeScale3D(DoorScale);
-    Mesh->SetRelativeLocation(FVector(0.0f, 0.0f, DoorScale.Z * 50.0f));
-}
-
-void AFogTownDoor::Tick(float DeltaTime)
-{
-    Super::Tick(DeltaTime);
-    if (bOpening && !bOpen)
-    {
-        OpenAmount = FMath::Min(1.0f, OpenAmount + DeltaTime * 0.45f);
-        SetActorRotation(FRotator(0.0f, GetActorRotation().Yaw + DeltaTime * 48.0f, 0.0f));
-        if (OpenAmount > 0.35f)
-        {
-            Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        }
-        if (OpenAmount >= 1.0f)
-        {
-            bOpen = true;
-        }
-    }
+    RequiredItem = InRequiredItem;
+    LockedKey = InLockedKey;
+    OpenedKey = InOpenedKey;
+    AdvanceToStage = InAdvanceToStage;
+    bIsHotelDoor = bInHotelDoor;
+    bIsShrine = bInShrine;
 }
 
 void AFogTownDoor::TryOpen(AFogTownCharacter* Player)
 {
-    if (!Player || bOpen || bOpening) { return; }
-    if (!Player->HasItem(RequiredItemId))
+    if (!Player || bOpen) { return; }
+
+    if (!Player->HasItem(RequiredItem))
     {
-        Player->ShowMessage(LockedMessage, 4.5f);
+        Player->ShowMessage(LockedKey, 4.5f);
         return;
     }
-    bOpening = true;
-    Player->ShowMessage(OpenMessage, 6.0f);
-    if (bWinOnOpen)
+
+    FFogTownAudio::Play2D(this, TEXT("door_creak.wav"), 0.95f);
+
+    if (bIsHotelDoor)
     {
-        Player->WinGame();
+        bOpen = true;
+        const bool bAllNotes = Player->NotesFound >= AFogTownCharacter::TotalNotes;
+        Player->WinGame(bAllNotes ? 3 : 1);
+        return;
     }
-    else if (AdvancesToStage > 0)
+    if (bIsShrine)
     {
-        Player->AdvanceStage(AdvancesToStage);
+        bOpen = true;
+        Player->WinGame(2);
+        return;
+    }
+
+    bOpen = true;
+    DoorMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    DoorMesh->SetVisibility(false);
+    Player->ShowMessage(OpenedKey, 4.0f);
+    if (AdvanceToStage > 0)
+    {
+        Player->AdvanceStage(AdvanceToStage);
     }
 }

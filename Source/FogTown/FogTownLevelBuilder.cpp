@@ -5,597 +5,742 @@
 #include "Components/SkyLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
-#include "Engine/DirectionalLight.h"
-#include "Engine/ExponentialHeightFog.h"
-#include "Engine/PointLight.h"
-#include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
-#include "Engine/StaticMeshActor.h"
 #include "FogTownCharacter.h"
 #include "FogTownDoor.h"
 #include "FogTownEnemy.h"
 #include "FogTownPickup.h"
-#include "GameFramework/Controller.h"
-#include "GameFramework/PlayerStart.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "UObject/ConstructorHelpers.h"
 
-// City layout (cm): 6x6 blocks, block pitch 2400, city spans
-// X/Y -7200..7200 (144m x 144m). Roads run on multiples of 2400.
-// Five districts west->east, separated by fences with locked gates
-// on the main road (Y=0):
-//   Stage 1 entrance   X -7200..-4800   flashlight
-//   Stage 2 main street X -4800..-2400  clinic key
-//   Stage 3 clinic     X -2400..0       school key
-//   Stage 4 school     X 0..2400        hotel key
-//   Stage 5 hotel      X 2400..7200     truth note + escape
-
+// City layout (centimetres). 20 x 20 blocks on a 2750 pitch =
+// 550m x 550m = 30.25 hectares. Five districts, each 110m wide,
+// gated by fences the player crosses eastward along the main road (Y=0).
 namespace
 {
-    const float CityHalf = 7200.0f;
-    const float Pitch = 2400.0f;
+    constexpr float Pitch = 2750.0f;
+    constexpr int32 Blocks = 20;
+    constexpr float CityHalf = Pitch * Blocks * 0.5f; // 27500
+    constexpr float RoadHalf = 520.0f;
+    // District fence X positions (between the five districts).
+    constexpr float FenceX[4] = { -16500.0f, -5500.0f, 5500.0f, 16500.0f };
+    // District centres.
+    constexpr float DistrictX[5] = { -22000.0f, -11000.0f, 0.0f, 11000.0f, 22000.0f };
 
-    int32 NextRand(int32& Seed)
+    FLinearColor Palette(int32 Index)
     {
-        Seed = static_cast<int32>((static_cast<int64>(Seed) * 1103515245 + 12345) % 2147483647);
-        return Seed;
+        static const FLinearColor Colors[] = {
+            FLinearColor(0.32f, 0.30f, 0.28f), FLinearColor(0.36f, 0.28f, 0.22f),
+            FLinearColor(0.26f, 0.29f, 0.33f), FLinearColor(0.38f, 0.34f, 0.27f),
+            FLinearColor(0.29f, 0.26f, 0.30f), FLinearColor(0.33f, 0.31f, 0.24f),
+            FLinearColor(0.24f, 0.27f, 0.25f), FLinearColor(0.40f, 0.33f, 0.28f),
+        };
+        return Colors[FMath::Abs(Index) % 8];
     }
 }
 
 AFogTownLevelBuilder::AFogTownLevelBuilder()
 {
     PrimaryActorTick.bCanEverTick = false;
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Cylinder(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+    if (Cube.Succeeded()) { CubeMesh = Cube.Object; }
+    if (Cylinder.Succeeded()) { CylinderMesh = Cylinder.Object; }
 }
 
 void AFogTownLevelBuilder::BeginPlay()
 {
     Super::BeginPlay();
-    if (bBuilt) { return; }
-    bBuilt = true;
     BuildAtmosphere();
     BuildCity();
     BuildLandmarks();
     BuildGameplay();
+
+    // Place the player at the town entrance, facing east into the fog,
+    // then show the language menu; the opening film follows the choice.
+    if (AFogTownCharacter* Player = Cast<AFogTownCharacter>(
+            UGameplayStatics::GetPlayerCharacter(GetWorld(), 0)))
+    {
+        Player->SetActorLocation(FVector(-25600.0f, 0.0f, 220.0f));
+        Player->SetActorRotation(FRotator(0.0f, 0.0f, 0.0f));
+        if (APlayerController* PC = Cast<APlayerController>(Player->GetController()))
+        {
+            PC->SetControlRotation(FRotator(-4.0f, 0.0f, 0.0f));
+        }
+        Player->SetObjective(EFogString::ObjStart);
+        Player->BeginLanguageSelect(
+            FVector(-29200.0f, -1400.0f, 900.0f),
+            FVector(-23800.0f, 300.0f, 420.0f),
+            FVector(-22000.0f, 0.0f, 260.0f));
+    }
+}
+
+UMaterialInterface* AFogTownLevelBuilder::ColorMaterial(const FLinearColor& Color)
+{
+    const FString Key = FString::Printf(TEXT("%.3f_%.3f_%.3f"),
+        Color.R, Color.G, Color.B);
+    if (UMaterialInterface** Found = MaterialCache.Find(Key))
+    {
+        return *Found;
+    }
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> BaseMat(
+        TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+    UMaterialInterface* Result = nullptr;
+    if (BaseMat.Succeeded())
+    {
+        UMaterialInstanceDynamic* Dyn =
+            UMaterialInstanceDynamic::Create(BaseMat.Object, this);
+        if (Dyn)
+        {
+            Dyn->SetVectorParameterValue(TEXT("Color"), Color);
+            Result = Dyn;
+        }
+    }
+    MaterialCache.Add(Key, Result);
+    return Result;
 }
 
 AActor* AFogTownLevelBuilder::SpawnBox(const FVector& Location, const FVector& Scale,
-    const FLinearColor& Color, bool bCollide)
+    const FLinearColor& Color, bool bCollide, const FRotator& Rotation)
 {
-    AStaticMeshActor* Actor = GetWorld()->SpawnActor<AStaticMeshActor>(Location, FRotator::ZeroRotator);
+    if (!CubeMesh) { return nullptr; }
+    AActor* Actor = GetWorld()->SpawnActor<AActor>(Location, Rotation);
     if (!Actor) { return nullptr; }
-    UStaticMeshComponent* Mesh = Actor->GetStaticMeshComponent();
-    if (!CubeMesh)
+    UStaticMeshComponent* Mesh = NewObject<UStaticMeshComponent>(Actor);
+    Mesh->SetStaticMesh(CubeMesh);
+    Mesh->SetRelativeScale3D(Scale);
+    Mesh->SetCastShadow(false); // fog hides shadows; big perf win
+    if (UMaterialInterface* Mat = ColorMaterial(Color))
     {
-        CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+        Mesh->SetMaterial(0, Mat);
     }
-    if (CubeMesh) { Mesh->SetStaticMesh(CubeMesh); }
-    Mesh->SetWorldScale3D(Scale);
-    Mesh->SetCollisionProfileName(bCollide ? TEXT("BlockAll") : TEXT("NoCollision"));
-    Mesh->SetCastShadow(false); // fog + one flashlight carry the mood; saves perf
-
-    const FString Key = FString::Printf(TEXT("%.3f,%.3f,%.3f"), Color.R, Color.G, Color.B);
-    UMaterialInstanceDynamic* MID = nullptr;
-    if (UMaterialInstanceDynamic** Found = MaterialCache.Find(Key))
-    {
-        MID = *Found;
-    }
-    else if (UMaterialInterface* Base = LoadObject<UMaterialInterface>(
-                 nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
-    {
-        MID = UMaterialInstanceDynamic::Create(Base, this);
-        MID->SetVectorParameterValue(TEXT("Color"), Color);
-        MaterialCache.Add(Key, MID);
-    }
-    if (MID) { Mesh->SetMaterial(0, MID); }
+    Mesh->SetCollisionEnabled(bCollide
+        ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+    Actor->SetRootComponent(Mesh);
+    Mesh->RegisterComponent();
     return Actor;
 }
 
-void AFogTownLevelBuilder::SpawnStreetlight(const FVector& Location, bool bLit, bool bRealLight)
+AActor* AFogTownLevelBuilder::SpawnCylinder(const FVector& Location,
+    const FVector& Scale, const FLinearColor& Color, bool bCollide)
 {
-    SpawnBox(Location + FVector(0.0f, 0.0f, 260.0f), FVector(0.14f, 0.14f, 5.2f),
-        FLinearColor(0.08f, 0.08f, 0.09f));
-    SpawnBox(Location + FVector(0.0f, 0.0f, 512.0f), FVector(0.55f, 0.55f, 0.2f),
-        bLit ? FLinearColor(1.0f, 0.75f, 0.4f) : FLinearColor(0.12f, 0.12f, 0.12f), false);
-    // Most lamps are emissive-looking boxes only; a few carry real lights.
-    if (bLit && bRealLight)
+    if (!CylinderMesh) { return nullptr; }
+    AActor* Actor = GetWorld()->SpawnActor<AActor>(Location, FRotator::ZeroRotator);
+    if (!Actor) { return nullptr; }
+    UStaticMeshComponent* Mesh = NewObject<UStaticMeshComponent>(Actor);
+    Mesh->SetStaticMesh(CylinderMesh);
+    Mesh->SetRelativeScale3D(Scale);
+    Mesh->SetCastShadow(false);
+    if (UMaterialInterface* Mat = ColorMaterial(Color))
     {
-        APointLight* Light = GetWorld()->SpawnActor<APointLight>(
-            Location + FVector(0.0f, 0.0f, 490.0f), FRotator::ZeroRotator);
-        if (Light)
-        {
-            Light->GetLightComponent()->SetIntensity(22000.0f);
-            Light->GetLightComponent()->SetAttenuationRadius(1800.0f);
-            Light->GetLightComponent()->SetLightColor(FLinearColor(1.0f, 0.72f, 0.42f));
-            Light->GetLightComponent()->SetCastShadows(false);
-        }
+        Mesh->SetMaterial(0, Mat);
     }
+    Mesh->SetCollisionEnabled(bCollide
+        ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+    Actor->SetRootComponent(Mesh);
+    Mesh->RegisterComponent();
+    return Actor;
 }
 
-void AFogTownLevelBuilder::SpawnSign(const FString& Text, const FVector& Location,
-    const FRotator& Rotation, float Size, const FLinearColor& Color)
+void AFogTownLevelBuilder::SpawnText(const FString& Text, const FVector& Location,
+    float WorldSize, const FLinearColor& Color, float Yaw)
 {
-    AStaticMeshActor* Actor = GetWorld()->SpawnActor<AStaticMeshActor>(Location, Rotation);
+    AActor* Actor = GetWorld()->SpawnActor<AActor>(Location, FRotator(0.0f, Yaw, 0.0f));
     if (!Actor) { return; }
     UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Actor);
-    Label->RegisterComponent();
-    Actor->AddInstanceComponent(Label);
     Label->SetText(FText::FromString(Text));
-    Label->SetWorldSize(Size);
+    Label->SetWorldSize(WorldSize);
     Label->SetTextRenderColor(Color.ToFColor(true));
-    Label->SetHorizontalAlignment(EHTA_Center);
+    Label->SetHorizontalAlignment(EHorizTextAligment::EHTA_Center);
+    Actor->SetRootComponent(Label);
+    Label->RegisterComponent();
 }
 
-void AFogTownLevelBuilder::SpawnBuilding(const FVector& Center, float Footprint,
-    float Height, const FLinearColor& Color, int32& Seed)
+void AFogTownLevelBuilder::SpawnStreetlight(const FVector& Location, bool bLit)
 {
-    SpawnBox(FVector(Center.X, Center.Y, Height * 0.5f),
-        FVector(Footprint / 100.0f, Footprint / 100.0f, Height / 100.0f), Color);
-    // Roof slab
-    SpawnBox(FVector(Center.X, Center.Y, Height + 25.0f),
-        FVector(Footprint / 100.0f + 0.3f, Footprint / 100.0f + 0.3f, 0.5f),
-        FLinearColor(0.10f, 0.10f, 0.11f), false);
-    // Windows on two faces; roughly one in nine is lit.
-    const int32 Floors = FMath::Clamp(static_cast<int32>(Height / 340.0f), 2, 6);
-    for (int32 Face = 0; Face < 2; ++Face)
+    SpawnCylinder(Location + FVector(0.0f, 0.0f, 260.0f),
+        FVector(0.16f, 0.16f, 5.2f), FLinearColor(0.16f, 0.17f, 0.18f), false);
+    const FLinearColor LampColor = bLit
+        ? FLinearColor(1.0f, 0.82f, 0.5f) : FLinearColor(0.25f, 0.25f, 0.24f);
+    SpawnBox(Location + FVector(0.0f, 0.0f, 545.0f),
+        FVector(0.55f, 0.55f, 0.3f), LampColor, false);
+
+    // Cap real point lights hard: fog means only nearby lamps matter.
+    if (bLit && RealLightCount < 42)
     {
-        for (int32 Floor = 0; Floor < Floors; ++Floor)
+        RealLightCount++;
+        AActor* Actor = GetWorld()->SpawnActor<AActor>(
+            Location + FVector(0.0f, 0.0f, 530.0f), FRotator::ZeroRotator);
+        if (Actor)
         {
-            for (int32 Col = 0; Col < 2; ++Col)
-            {
-                const bool bLitWindow = (NextRand(Seed) % 9) == 0;
-                const float Off = -Footprint * 0.24f + Col * Footprint * 0.48f;
-                const float Z = 300.0f + Floor * 330.0f;
-                if (Z > Height - 120.0f) { continue; }
-                const FLinearColor WinColor = bLitWindow
-                    ? FLinearColor(0.95f, 0.72f, 0.38f) : FLinearColor(0.04f, 0.05f, 0.07f);
-                if (Face == 0)
-                {
-                    SpawnBox(FVector(Center.X + Off, Center.Y - Footprint * 0.5f - 6.0f, Z),
-                        FVector(1.4f, 0.08f, 2.0f), WinColor, false);
-                }
-                else
-                {
-                    SpawnBox(FVector(Center.X - Footprint * 0.5f - 6.0f, Center.Y + Off, Z),
-                        FVector(0.08f, 1.4f, 2.0f), WinColor, false);
-                }
-            }
+            UPointLightComponent* Light = NewObject<UPointLightComponent>(Actor);
+            Light->SetIntensity(26000.0f);
+            Light->SetAttenuationRadius(1900.0f);
+            Light->SetLightColor(FLinearColor(1.0f, 0.80f, 0.52f));
+            Light->SetCastShadows(false);
+            Actor->SetRootComponent(Light);
+            Light->RegisterComponent();
         }
     }
 }
 
-void AFogTownLevelBuilder::SpawnCar(const FVector& Location, float Yaw, const FLinearColor& Color)
+void AFogTownLevelBuilder::SpawnCar(const FVector& Location, float Yaw,
+    const FLinearColor& Color)
 {
-    // Axis-aligned cars only (Yaw 0 or 90) keeps placeholder math simple.
-    const bool bAlongY = FMath::Abs(Yaw) > 45.0f;
-    const FVector Body = bAlongY ? FVector(1.9f, 4.4f, 0.75f) : FVector(4.4f, 1.9f, 0.75f);
-    const FVector Cabin = bAlongY ? FVector(1.7f, 2.3f, 0.65f) : FVector(2.3f, 1.7f, 0.65f);
-    SpawnBox(Location + FVector(0.0f, 0.0f, 62.0f), Body, Color);
-    SpawnBox(Location + FVector(0.0f, 0.0f, 128.0f), Cabin, FLinearColor(0.05f, 0.06f, 0.08f));
-    const float A = 150.0f, B = 88.0f;
-    const FVector Offsets[4] = {
-        bAlongY ? FVector(B, A, 36.0f) : FVector(A, B, 36.0f),
-        bAlongY ? FVector(-B, A, 36.0f) : FVector(A, -B, 36.0f),
-        bAlongY ? FVector(B, -A, 36.0f) : FVector(-A, B, 36.0f),
-        bAlongY ? FVector(-B, -A, 36.0f) : FVector(-A, -B, 36.0f)
-    };
-    for (const FVector& O : Offsets)
-    {
-        SpawnBox(Location + O, FVector(0.72f, 0.72f, 0.72f), FLinearColor(0.03f, 0.03f, 0.03f));
-    }
+    const FRotator Rot(0.0f, Yaw, 0.0f);
+    SpawnBox(Location + FVector(0.0f, 0.0f, 55.0f),
+        FVector(4.4f, 1.9f, 0.75f), Color, true, Rot);
+    SpawnBox(Location + FVector(0.0f, 0.0f, 125.0f),
+        FVector(2.3f, 1.7f, 0.65f), FLinearColor(0.12f, 0.14f, 0.17f), true, Rot);
 }
 
-void AFogTownLevelBuilder::SpawnFenceWithGate(float X, const FString& RequiredItemId,
-    const FString& LockedMessage, const FString& OpenMessage, int32 AdvancesToStage)
+void AFogTownLevelBuilder::SpawnBuilding(const FVector& Center, float Width,
+    float Depth, float Height, const FLinearColor& Color, bool bWindows)
 {
-    const FLinearColor FenceColor(0.16f, 0.15f, 0.14f);
-    // Fence wall across the whole city width, gap at the main road (Y=0).
-    for (float Y = -CityHalf + 600.0f; Y < CityHalf; Y += 1200.0f)
-    {
-        if (FMath::Abs(Y) < 900.0f) { continue; } // gate gap
-        SpawnBox(FVector(X, Y, 210.0f), FVector(0.35f, 12.0f, 4.2f), FenceColor);
-    }
-    // Fill fence pieces beside the gate so there is no walk-around gap.
-    SpawnBox(FVector(X, -900.0f, 210.0f), FVector(0.35f, 6.0f, 4.2f), FenceColor);
-    SpawnBox(FVector(X, 900.0f, 210.0f), FVector(0.35f, 6.0f, 4.2f), FenceColor);
-    // Gate posts + the gate itself.
-    SpawnBox(FVector(X, -520.0f, 260.0f), FVector(0.5f, 0.5f, 5.2f), FLinearColor(0.1f, 0.09f, 0.08f));
-    SpawnBox(FVector(X, 520.0f, 260.0f), FVector(0.5f, 0.5f, 5.2f), FLinearColor(0.1f, 0.09f, 0.08f));
-    AFogTownDoor* Gate = GetWorld()->SpawnActor<AFogTownDoor>(
-        FVector(X, 0.0f, 0.0f), FRotator(0.0f, 90.0f, 0.0f));
-    if (Gate)
-    {
-        Gate->RequiredItemId = RequiredItemId;
-        Gate->LockedMessage = LockedMessage;
-        Gate->OpenMessage = OpenMessage;
-        Gate->AdvancesToStage = AdvancesToStage;
-        Gate->DoorScale = FVector(9.6f, 0.3f, 4.4f);
-        Gate->ApplyScale();
-    }
-}
+    BuildingCount++;
+    SpawnBox(Center + FVector(0.0f, 0.0f, Height * 0.5f),
+        FVector(Width / 100.0f, Depth / 100.0f, Height / 100.0f), Color, true);
+    // Roof slab.
+    SpawnBox(Center + FVector(0.0f, 0.0f, Height + 18.0f),
+        FVector((Width + 70.0f) / 100.0f, (Depth + 70.0f) / 100.0f, 0.36f),
+        FLinearColor(0.15f, 0.14f, 0.14f), false);
 
-void AFogTownLevelBuilder::SpawnNote(const FVector& Location, const FString& Title, const FString& Body)
-{
-    AFogTownPickup* Note = GetWorld()->SpawnActor<AFogTownPickup>(Location, FRotator::ZeroRotator);
-    if (Note)
+    if (!bWindows) { return; }
+    // Sparse windows on the two street-facing sides only (actor budget).
+    const int32 Floors = FMath::Max(1, static_cast<int32>(Height / 340.0f));
+    const int32 Cols = FMath::Max(2, static_cast<int32>(Width / 420.0f));
+    for (int32 Floor = 0; Floor < Floors; ++Floor)
     {
-        Note->Type = EFogPickupType::Note;
-        Note->Title = Title;
-        Note->Body = Body;
+        for (int32 Col = 0; Col < Cols; ++Col)
+        {
+            const uint32 Hash = static_cast<uint32>(
+                (Center.X + Col * 977.0f + Floor * 131.0f) * 0.37f);
+            if (Hash % 5 >= 1) { continue; } // sparse: actor budget in a 30ha city
+            const bool bLit = (Hash % 7) == 0;
+            const FLinearColor WinColor = bLit
+                ? FLinearColor(1.0f, 0.78f, 0.45f)
+                : FLinearColor(0.08f, 0.10f, 0.13f);
+            const float X = Center.X - Width * 0.5f + (Col + 0.5f) * (Width / Cols);
+            const float Z = 230.0f + Floor * 340.0f;
+            if (Z > Height - 120.0f) { continue; }
+            // One road-facing side only.
+            const float SideY = Center.Y + (Center.Y >= 0.0f
+                ? -Depth * 0.5f - 6.0f : Depth * 0.5f + 6.0f);
+            SpawnBox(FVector(X, SideY, Z),
+                FVector(1.15f, 0.12f, 1.6f), WinColor, false);
+        }
     }
-}
-
-void AFogTownLevelBuilder::SpawnItem(const FVector& Location, const FString& ItemId,
-    const FString& Title, const FString& Message, const FLinearColor& GlowColor)
-{
-    AFogTownPickup* Item = GetWorld()->SpawnActor<AFogTownPickup>(Location, FRotator::ZeroRotator);
-    if (Item)
-    {
-        Item->Type = EFogPickupType::StageItem;
-        Item->ItemId = ItemId;
-        Item->Title = Title;
-        Item->CollectMessage = Message;
-        Item->SetGlowColor(GlowColor);
-        Item->SetActorScale3D(FVector(0.7f, 0.7f, 0.7f));
-    }
-}
-
-void AFogTownLevelBuilder::SpawnCreature(const FVector& Location, const TArray<FVector>& Patrol)
-{
-    AFogTownEnemy* Enemy = GetWorld()->SpawnActor<AFogTownEnemy>(Location, FRotator::ZeroRotator);
-    if (Enemy) { Enemy->PatrolPoints = Patrol; }
 }
 
 void AFogTownLevelBuilder::BuildAtmosphere()
 {
-    AExponentialHeightFog* Fog = GetWorld()->SpawnActor<AExponentialHeightFog>(
+    // Ground: one huge slab.
+    SpawnBox(FVector(0.0f, 0.0f, -60.0f),
+        FVector((CityHalf * 2.0f + 6000.0f) / 100.0f,
+            (CityHalf * 2.0f + 6000.0f) / 100.0f, 1.2f),
+        FLinearColor(0.16f, 0.17f, 0.16f), true);
+
+    // Dim dusk sun + sky.
+    AActor* SunActor = GetWorld()->SpawnActor<AActor>(
+        FVector(0.0f, 0.0f, 6000.0f), FRotator(-38.0f, -55.0f, 0.0f));
+    if (SunActor)
+    {
+        UDirectionalLightComponent* Sun =
+            NewObject<UDirectionalLightComponent>(SunActor);
+        Sun->SetIntensity(1.1f);
+        Sun->SetLightColor(FLinearColor(0.75f, 0.78f, 0.85f));
+        Sun->SetCastShadows(false);
+        SunActor->SetRootComponent(Sun);
+        Sun->RegisterComponent();
+    }
+    AActor* SkyActor = GetWorld()->SpawnActor<AActor>(
         FVector::ZeroVector, FRotator::ZeroRotator);
-    if (Fog)
+    if (SkyActor)
     {
-        UExponentialHeightFogComponent* C = Fog->GetComponent();
-        C->SetFogDensity(0.038f);
-        C->SetFogHeightFalloff(0.10f);
-        C->SetFogInscatteringColor(FLinearColor(0.62f, 0.66f, 0.70f));
-        C->SetDirectionalInscatteringExponent(4.0f);
-        C->SetVolumetricFog(true);
+        USkyLightComponent* Sky = NewObject<USkyLightComponent>(SkyActor);
+        Sky->SetIntensity(0.55f);
+        SkyActor->SetRootComponent(Sky);
+        Sky->RegisterComponent();
     }
 
-    ADirectionalLight* Sun = GetWorld()->SpawnActor<ADirectionalLight>(
-        FVector(0.0f, 0.0f, 6000.0f), FRotator(-38.0f, -35.0f, 0.0f));
-    if (Sun)
+    // Dense volumetric fog: the city's mood and its performance shield.
+    AActor* FogActor = GetWorld()->SpawnActor<AActor>(
+        FVector::ZeroVector, FRotator::ZeroRotator);
+    if (FogActor)
     {
-        Sun->GetLightComponent()->SetIntensity(1.1f);
-        Sun->GetLightComponent()->SetLightColor(FLinearColor(0.75f, 0.8f, 0.88f));
-    }
-
-    ASkyLight* Sky = GetWorld()->SpawnActor<ASkyLight>(
-        FVector(0.0f, 0.0f, 5000.0f), FRotator::ZeroRotator);
-    if (Sky)
-    {
-        Sky->GetLightComponent()->SetIntensity(0.35f);
-        Sky->GetLightComponent()->SetLightColor(FLinearColor(0.6f, 0.65f, 0.72f));
+        UExponentialHeightFogComponent* Fog =
+            NewObject<UExponentialHeightFogComponent>(FogActor);
+        Fog->SetFogDensity(0.028f);
+        Fog->SetFogHeightFalloff(0.12f);
+        Fog->SetFogInscatteringColor(FLinearColor(0.52f, 0.55f, 0.58f));
+        Fog->SetVolumetricFog(true);
+        Fog->SetVolumetricFogExtinctionScale(1.6f);
+        Fog->SetVolumetricFogDistance(6500.0f);
+        FogActor->SetRootComponent(Fog);
+        Fog->RegisterComponent();
     }
 }
 
 void AFogTownLevelBuilder::BuildCity()
 {
-    const FLinearColor Asphalt(0.055f, 0.055f, 0.06f);
-    const FLinearColor Ground(0.09f, 0.10f, 0.09f);
-    const FLinearColor Sidewalk(0.15f, 0.15f, 0.16f);
+    const FLinearColor RoadColor(0.10f, 0.10f, 0.11f);
+    const FLinearColor SidewalkColor(0.30f, 0.30f, 0.29f);
 
-    SpawnBox(FVector(0.0f, 0.0f, -60.0f), FVector(160.0f, 160.0f, 1.0f), Ground);
-
-    // Road grid: strips on every pitch line, both directions.
-    for (int32 i = -3; i <= 3; ++i)
+    // Road grid: full-length strips both directions.
+    for (int32 i = 0; i <= Blocks; ++i)
     {
-        const float P = i * Pitch;
-        SpawnBox(FVector(P, 0.0f, -8.0f), FVector(9.0f, 148.0f, 0.12f), Asphalt, false);
-        SpawnBox(FVector(0.0f, P, -8.0f), FVector(148.0f, 9.0f, 0.12f), Asphalt, false);
-        SpawnBox(FVector(P + 560.0f, 0.0f, 0.0f), FVector(1.6f, 148.0f, 0.18f), Sidewalk, false);
-        SpawnBox(FVector(P - 560.0f, 0.0f, 0.0f), FVector(1.6f, 148.0f, 0.18f), Sidewalk, false);
+        const float P = -CityHalf + i * Pitch;
+        SpawnBox(FVector(P, 0.0f, 4.0f),
+            FVector((RoadHalf * 2.0f) / 100.0f, (CityHalf * 2.0f) / 100.0f, 0.08f),
+            RoadColor, false);
+        SpawnBox(FVector(0.0f, P, 4.0f),
+            FVector((CityHalf * 2.0f) / 100.0f, (RoadHalf * 2.0f) / 100.0f, 0.08f),
+            RoadColor, false);
     }
-    // Main-road center dashes.
-    for (int32 i = -16; i <= 16; ++i)
-    {
-        SpawnBox(FVector(i * 420.0f, 0.0f, 1.0f), FVector(1.8f, 0.16f, 0.03f),
-            FLinearColor(0.55f, 0.5f, 0.32f), false);
-    }
+    // Sidewalks along the main road only (actor budget).
+    SpawnBox(FVector(0.0f, RoadHalf + 130.0f, 10.0f),
+        FVector((CityHalf * 2.0f) / 100.0f, 2.6f, 0.2f), SidewalkColor, false);
+    SpawnBox(FVector(0.0f, -RoadHalf - 130.0f, 10.0f),
+        FVector((CityHalf * 2.0f) / 100.0f, 2.6f, 0.2f), SidewalkColor, false);
 
-    // 6x6 blocks, four buildings each. Clinic/school/hotel blocks are
-    // replaced by landmarks in BuildLandmarks.
-    const FLinearColor Palette[] = {
-        FLinearColor(0.20f, 0.18f, 0.17f), FLinearColor(0.24f, 0.20f, 0.18f),
-        FLinearColor(0.17f, 0.19f, 0.21f), FLinearColor(0.26f, 0.23f, 0.20f),
-        FLinearColor(0.19f, 0.16f, 0.15f), FLinearColor(0.22f, 0.21f, 0.19f)
-    };
-    int32 Seed = 12345;
-    for (int32 BX = 0; BX < 6; ++BX)
+    // Buildings: two per block, deterministic variety, skipping the
+    // landmark plots and the Mira Square plaza blocks.
+    for (int32 Bx = 0; Bx < Blocks; ++Bx)
     {
-        for (int32 BY = 0; BY < 6; ++BY)
+        for (int32 By = 0; By < Blocks; ++By)
         {
-            const float CX = -6000.0f + BX * Pitch;
-            const float CY = -6000.0f + BY * Pitch;
-            const bool bClinicBlock = (BX == 2 && BY == 3);   // (-1200, 1200)
-            const bool bSchoolBlock = (BX == 3 && BY == 2);   // (1200, -1200)
-            const bool bSquareBlock = (BX == 3 && BY == 3);   // (1200, 1200) plaza
-            if (bClinicBlock || bSchoolBlock || bSquareBlock) { continue; }
-            for (int32 Q = 0; Q < 4; ++Q)
+            const float Cx = -CityHalf + (Bx + 0.5f) * Pitch;
+            const float Cy = -CityHalf + (By + 0.5f) * Pitch;
+            // Keep the plaza (district 4 centre) and landmark rows clear.
+            if (FMath::Abs(Cx - DistrictX[3]) < Pitch && FMath::Abs(Cy) < Pitch)
             {
-                const float OX = (Q % 2 == 0) ? -560.0f : 560.0f;
-                const float OY = (Q < 2) ? -560.0f : 560.0f;
-                const float Height = 850.0f + static_cast<float>(NextRand(Seed) % 1650);
-                SpawnBuilding(FVector(CX + OX, CY + OY, 0.0f), 920.0f, Height,
-                    Palette[NextRand(Seed) % 6], Seed);
+                continue;
+            }
+            const uint32 Seed = static_cast<uint32>(Bx * 73856093 ^ By * 19349663);
+            for (int32 Part = 0; Part < 2; ++Part)
+            {
+                const uint32 H = Seed + Part * 83492791u;
+                const float OffX = (Part == 0 ? -430.0f : 430.0f) +
+                    static_cast<float>(H % 160) - 80.0f;
+                const float OffY = static_cast<float>((H >> 8) % 500) - 250.0f;
+                const float Width = 780.0f + static_cast<float>(H % 420);
+                const float Depth = 780.0f + static_cast<float>((H >> 5) % 420);
+                const float Height = 700.0f + static_cast<float>((H >> 11) % 2100);
+                // Skip plots that would swallow a landmark on the main road.
+                if (FMath::Abs(Cy + OffY) < 1150.0f &&
+                    (FMath::Abs(Cx + OffX - DistrictX[0]) < 1500.0f ||
+                     FMath::Abs(Cx + OffX - DistrictX[1]) < 1500.0f ||
+                     FMath::Abs(Cx + OffX - DistrictX[2]) < 1500.0f ||
+                     FMath::Abs(Cx + OffX - DistrictX[4]) < 1500.0f))
+                {
+                    continue;
+                }
+                SpawnBuilding(FVector(Cx + OffX, Cy + OffY, 0.0f),
+                    Width, Depth, Height, Palette(static_cast<int32>(H % 8)));
             }
         }
     }
 
-    // Streetlights at intersections; half dead, real lights capped.
-    int32 LightIndex = 0;
-    for (int32 IX = -3; IX <= 3; ++IX)
+    // Streetlights at intersections; about half dead, real lights capped.
+    for (int32 Ix = 0; Ix <= Blocks; ++Ix)
     {
-        for (int32 IY = -3; IY <= 3; ++IY)
+        for (int32 Iy = 0; Iy <= Blocks; ++Iy)
         {
-            if (IX == -3 || IX == 3 || IY == -3 || IY == 3) { continue; }
-            const bool bLit = ((IX + IY) % 2 == 0);
-            SpawnStreetlight(FVector(IX * Pitch + 500.0f, IY * Pitch + 500.0f, 0.0f),
-                bLit, bLit && (LightIndex++ % 3 == 0));
+            if ((Ix + Iy) % 2 != 0) { continue; }
+            const float X = -CityHalf + Ix * Pitch;
+            const float Y = -CityHalf + Iy * Pitch;
+            const bool bLit = ((Ix * 31 + Iy * 17) % 5) < 3;
+            SpawnStreetlight(FVector(X + RoadHalf + 90.0f, Y + RoadHalf + 90.0f, 0.0f), bLit);
         }
     }
 
-    // Abandoned cars scattered on the roads.
+    // Abandoned cars and crates scattered on the streets.
     const FLinearColor CarColors[] = {
-        FLinearColor(0.32f, 0.1f, 0.09f), FLinearColor(0.12f, 0.16f, 0.24f),
-        FLinearColor(0.3f, 0.3f, 0.3f), FLinearColor(0.16f, 0.22f, 0.16f)
+        FLinearColor(0.35f, 0.12f, 0.10f), FLinearColor(0.14f, 0.20f, 0.32f),
+        FLinearColor(0.30f, 0.30f, 0.30f), FLinearColor(0.16f, 0.24f, 0.16f),
+        FLinearColor(0.38f, 0.30f, 0.14f),
     };
-    const FVector CarSpots[] = {
-        FVector(-6200.0f, 230.0f, 0.0f), FVector(-5400.0f, -2400.0f + 230.0f, 0.0f),
-        FVector(-3600.0f, -230.0f, 0.0f), FVector(-2400.0f + 230.0f, 1800.0f, 0.0f),
-        FVector(-1500.0f, 2400.0f - 230.0f, 0.0f), FVector(-600.0f, 230.0f, 0.0f),
-        FVector(900.0f, -230.0f, 0.0f), FVector(2400.0f - 230.0f, -3200.0f, 0.0f),
-        FVector(3300.0f, 230.0f, 0.0f), FVector(4800.0f + 230.0f, 2600.0f, 0.0f),
-        FVector(5600.0f, -230.0f, 0.0f), FVector(1200.0f, 4800.0f - 230.0f, 0.0f),
-        FVector(-6000.0f, -4800.0f + 230.0f, 0.0f), FVector(6000.0f, 2400.0f - 230.0f, 0.0f)
-    };
-    for (int32 i = 0; i < 14; ++i)
+    for (int32 i = 0; i < 34; ++i)
     {
-        SpawnCar(CarSpots[i], (i % 3 == 0) ? 90.0f : 0.0f, CarColors[i % 4]);
+        const uint32 H = static_cast<uint32>(i * 2654435761u);
+        const float X = -CityHalf + 1200.0f +
+            static_cast<float>(H % static_cast<uint32>(CityHalf * 2.0f - 2400.0f));
+        const int32 RoadIndex = static_cast<int32>((H >> 9) % (Blocks + 1));
+        const float Y = -CityHalf + RoadIndex * Pitch +
+            ((H >> 14) % 2 == 0 ? 240.0f : -240.0f);
+        SpawnCar(FVector(X, Y, 0.0f), ((H >> 17) % 2 == 0) ? 0.0f : 180.0f,
+            CarColors[i % 5]);
+    }
+    for (int32 i = 0; i < 46; ++i)
+    {
+        const uint32 H = static_cast<uint32>(i * 40503u + 77u);
+        const float X = -CityHalf + 900.0f +
+            static_cast<float>(H % static_cast<uint32>(CityHalf * 2.0f - 1800.0f));
+        const float Y = ((H >> 7) % 2 == 0 ? 1.0f : -1.0f) *
+            (RoadHalf + 260.0f + static_cast<float>((H >> 11) % 700));
+        const float S = 0.9f + static_cast<float>(H % 60) / 100.0f;
+        SpawnBox(FVector(X, Y, S * 50.0f), FVector(S, S, S),
+            FLinearColor(0.34f, 0.26f, 0.17f), true);
     }
 
-    // Crates / barriers.
-    const FVector CrateSpots[] = {
-        FVector(-5800.0f, -520.0f, 55.0f), FVector(-3000.0f, 520.0f, 55.0f),
-        FVector(-900.0f, -520.0f, 55.0f), FVector(1500.0f, 520.0f, 55.0f),
-        FVector(3900.0f, -520.0f, 55.0f), FVector(5900.0f, 520.0f, 55.0f)
-    };
-    for (const FVector& P : CrateSpots)
+    // Boundary walls so the fog city cannot be walked out of.
+    const FLinearColor WallColor(0.22f, 0.22f, 0.23f);
+    SpawnBox(FVector(-CityHalf - 200.0f, 0.0f, 500.0f),
+        FVector(4.0f, (CityHalf * 2.0f) / 100.0f, 10.0f), WallColor, true);
+    SpawnBox(FVector(CityHalf + 200.0f, 0.0f, 500.0f),
+        FVector(4.0f, (CityHalf * 2.0f) / 100.0f, 10.0f), WallColor, true);
+    SpawnBox(FVector(0.0f, -CityHalf - 200.0f, 500.0f),
+        FVector((CityHalf * 2.0f) / 100.0f, 4.0f, 10.0f), WallColor, true);
+    SpawnBox(FVector(0.0f, CityHalf + 200.0f, 500.0f),
+        FVector((CityHalf * 2.0f) / 100.0f, 4.0f, 10.0f), WallColor, true);
+}
+
+void AFogTownLevelBuilder::SpawnFenceLine(float X, const TArray<float>& GateYs)
+{
+    // Chain-link fence look: posts + a translucent-feeling dark panel,
+    // full city width except the gate gaps. No walk-around: the line
+    // runs wall to wall.
+    const FLinearColor FenceColor(0.20f, 0.22f, 0.24f);
+    TArray<float> Sorted = GateYs;
+    Sorted.Sort();
+    float Cursor = -CityHalf;
+    auto Panel = [&](float FromY, float ToY)
     {
-        SpawnBox(P, FVector(1.1f, 1.1f, 1.1f), FLinearColor(0.30f, 0.23f, 0.15f));
-        SpawnBox(P + FVector(130.0f, 0.0f, 0.0f), FVector(1.1f, 1.1f, 1.1f),
-            FLinearColor(0.27f, 0.20f, 0.13f));
+        if (ToY - FromY < 60.0f) { return; }
+        SpawnBox(FVector(X, (FromY + ToY) * 0.5f, 230.0f),
+            FVector(0.35f, (ToY - FromY) / 100.0f, 4.6f), FenceColor, true);
+        SpawnBox(FVector(X, (FromY + ToY) * 0.5f, 470.0f),
+            FVector(0.18f, (ToY - FromY) / 100.0f, 0.18f),
+            FLinearColor(0.35f, 0.36f, 0.38f), false);
+    };
+    for (float GateY : Sorted)
+    {
+        Panel(Cursor, GateY - 340.0f);
+        Cursor = GateY + 340.0f;
     }
+    Panel(Cursor, CityHalf);
+    for (float Y = -CityHalf; Y <= CityHalf; Y += 1375.0f)
+    {
+        SpawnCylinder(FVector(X, Y, 250.0f), FVector(0.14f, 0.14f, 5.0f),
+            FLinearColor(0.30f, 0.31f, 0.33f), false);
+    }
+}
 
-    // City boundary walls so the fog has an edge.
-    SpawnBox(FVector(-CityHalf - 200.0f, 0.0f, 400.0f), FVector(2.0f, 150.0f, 8.0f),
-        FLinearColor(0.13f, 0.13f, 0.14f));
-    SpawnBox(FVector(CityHalf + 200.0f, 0.0f, 400.0f), FVector(2.0f, 150.0f, 8.0f),
-        FLinearColor(0.13f, 0.13f, 0.14f));
-    SpawnBox(FVector(0.0f, -CityHalf - 200.0f, 400.0f), FVector(150.0f, 2.0f, 8.0f),
-        FLinearColor(0.13f, 0.13f, 0.14f));
-    SpawnBox(FVector(0.0f, CityHalf + 200.0f, 400.0f), FVector(150.0f, 2.0f, 8.0f),
-        FLinearColor(0.13f, 0.13f, 0.14f));
+AFogTownDoor* AFogTownLevelBuilder::SpawnGate(const FVector& Location,
+    const FString& RequiredItem, EFogString LockedKey,
+    EFogString OpenedKey, int32 AdvanceToStage)
+{
+    AFogTownDoor* Gate = GetWorld()->SpawnActor<AFogTownDoor>(
+        Location + FVector(0.0f, 0.0f, 230.0f), FRotator::ZeroRotator);
+    if (Gate)
+    {
+        Gate->Configure(RequiredItem, LockedKey, OpenedKey, AdvanceToStage);
+        Gate->SetActorScale3D(FVector(0.45f, 6.8f, 4.6f));
+    }
+    return Gate;
+}
 
-    // District fences + gates (stages 1->2, 2->3, 3->4, 4->5).
-    SpawnFenceWithGate(-4800.0f, TEXT("Flashlight"),
-        TEXT("The east gate is chained. You need light before you go deeper."),
-        TEXT("The chain falls. Main street..."), 2);
-    SpawnFenceWithGate(-2400.0f, TEXT("ClinicKey"),
-        TEXT("Locked. A small sign: CLINIC STAFF ONLY."),
-        TEXT("The clinic district. The radio is already hissing."), 3);
-    SpawnFenceWithGate(0.0f, TEXT("SchoolKey"),
-        TEXT("Locked. Chalk writing: NO RUNNING IN THE FOG."),
-        TEXT("The school district. Bells that never ring."), 4);
-    SpawnFenceWithGate(2400.0f, TEXT("HotelKey"),
-        TEXT("Locked. A brass plate: HOTEL MIRA GUESTS ONLY."),
-        TEXT("Hotel Mira district. Almost home. Almost out."), 5);
+void AFogTownLevelBuilder::SpawnPickup(const FVector& Location,
+    const FString& ItemId, EFogString MessageKey)
+{
+    AFogTownPickup* Pickup = GetWorld()->SpawnActor<AFogTownPickup>(
+        Location + FVector(0.0f, 0.0f, 110.0f), FRotator::ZeroRotator);
+    if (Pickup) { Pickup->Configure(ItemId, MessageKey); }
+}
+
+void AFogTownLevelBuilder::SpawnNote(const FVector& Location,
+    EFogString TitleKey, EFogString BodyKey)
+{
+    AFogTownPickup* Note = GetWorld()->SpawnActor<AFogTownPickup>(
+        Location + FVector(0.0f, 0.0f, 110.0f), FRotator::ZeroRotator);
+    if (Note) { Note->ConfigureNote(TitleKey, BodyKey); }
+}
+
+void AFogTownLevelBuilder::SpawnAmmo(const FVector& Location, int32 Amount)
+{
+    AFogTownPickup* Ammo = GetWorld()->SpawnActor<AFogTownPickup>(
+        Location + FVector(0.0f, 0.0f, 110.0f), FRotator::ZeroRotator);
+    if (Ammo) { Ammo->ConfigureAmmo(Amount); }
+}
+
+void AFogTownLevelBuilder::SpawnEnemy(const FVector& Location,
+    const TArray<FVector>& Patrol)
+{
+    AFogTownEnemy* Enemy = GetWorld()->SpawnActor<AFogTownEnemy>(
+        Location + FVector(0.0f, 0.0f, 120.0f), FRotator::ZeroRotator);
+    if (Enemy) { Enemy->SetPatrolPoints(Patrol); }
 }
 
 void AFogTownLevelBuilder::BuildLandmarks()
 {
-    int32 Seed = 777;
+    const FLinearColor SignColor(0.88f, 0.85f, 0.76f);
+    const FLinearColor DarkWood(0.24f, 0.18f, 0.12f);
 
-    // Stage 1: town entrance arch + sign.
-    SpawnBox(FVector(-6600.0f, -620.0f, 340.0f), FVector(0.4f, 0.4f, 6.8f),
-        FLinearColor(0.12f, 0.11f, 0.10f));
-    SpawnBox(FVector(-6600.0f, 620.0f, 340.0f), FVector(0.4f, 0.4f, 6.8f),
-        FLinearColor(0.12f, 0.11f, 0.10f));
-    SpawnBox(FVector(-6600.0f, 0.0f, 690.0f), FVector(0.35f, 13.0f, 0.5f),
-        FLinearColor(0.12f, 0.11f, 0.10f), false);
-    SpawnSign(TEXT("WELCOME TO FOG TOWN"), FVector(-6650.0f, 0.0f, 560.0f),
-        FRotator(0.0f, 180.0f, 0.0f), 130.0f, FLinearColor(0.75f, 0.78f, 0.8f));
-    SpawnSign(TEXT("POPULATION: 1"), FVector(-6650.0f, 0.0f, 400.0f),
-        FRotator(0.0f, 180.0f, 0.0f), 80.0f, FLinearColor(0.6f, 0.3f, 0.25f));
+    // --- District 1: entrance arch ---
+    SpawnBox(FVector(-25200.0f, -780.0f, 420.0f), FVector(0.9f, 0.9f, 8.4f),
+        DarkWood, true);
+    SpawnBox(FVector(-25200.0f, 780.0f, 420.0f), FVector(0.9f, 0.9f, 8.4f),
+        DarkWood, true);
+    SpawnBox(FVector(-25200.0f, 0.0f, 880.0f), FVector(0.7f, 17.5f, 2.2f),
+        DarkWood, false);
+    SpawnText(TEXT("WELCOME TO FOG TOWN"), FVector(-25260.0f, 0.0f, 920.0f),
+        150.0f, SignColor);
+    SpawnText(TEXT("POPULATION: 1"), FVector(-25260.0f, 0.0f, 760.0f),
+        95.0f, FLinearColor(0.75f, 0.30f, 0.25f));
+    // Bakery.
+    SpawnBuilding(FVector(-22800.0f, -1500.0f, 0.0f), 1300.0f, 1100.0f, 850.0f,
+        FLinearColor(0.42f, 0.34f, 0.24f));
+    SpawnText(TEXT("BAKERY"), FVector(-22800.0f, -2120.0f, 640.0f), 110.0f,
+        SignColor, 90.0f);
 
-    // Stage 2: main-street shop signs.
-    SpawnSign(TEXT("BAKERY"), FVector(-3600.0f, -1080.0f, 420.0f),
-        FRotator(0.0f, 90.0f, 0.0f), 110.0f, FLinearColor(0.8f, 0.65f, 0.4f));
-    SpawnSign(TEXT("RADIO REPAIR"), FVector(-3000.0f, 1080.0f, 420.0f),
-        FRotator(0.0f, -90.0f, 0.0f), 100.0f, FLinearColor(0.55f, 0.7f, 0.75f));
-
-    // Stage 3: clinic landmark, pale building + red cross.
-    SpawnBuilding(FVector(-1200.0f, 1500.0f, 0.0f), 1500.0f, 1500.0f,
-        FLinearColor(0.55f, 0.56f, 0.55f), Seed);
-    SpawnBox(FVector(-1200.0f, 720.0f, 1050.0f), FVector(0.9f, 0.12f, 2.7f),
-        FLinearColor(0.65f, 0.12f, 0.10f), false);
-    SpawnBox(FVector(-1200.0f, 720.0f, 1050.0f), FVector(2.7f, 0.12f, 0.9f),
-        FLinearColor(0.65f, 0.12f, 0.10f), false);
-    SpawnSign(TEXT("FOG TOWN CLINIC"), FVector(-1200.0f, 700.0f, 650.0f),
-        FRotator(0.0f, -90.0f, 0.0f), 120.0f, FLinearColor(0.85f, 0.85f, 0.82f));
-
-    // Central square (stage 4 entry): plaza, dry fountain, statue.
-    SpawnBox(FVector(1200.0f, 1200.0f, 4.0f), FVector(20.0f, 20.0f, 0.16f),
-        FLinearColor(0.18f, 0.18f, 0.19f), false);
-    SpawnBox(FVector(1200.0f, 1200.0f, 55.0f), FVector(6.0f, 6.0f, 1.1f),
-        FLinearColor(0.25f, 0.27f, 0.29f));
-    SpawnBox(FVector(1200.0f, 1200.0f, 130.0f), FVector(4.6f, 4.6f, 0.4f),
-        FLinearColor(0.10f, 0.14f, 0.16f), false);
-    SpawnBox(FVector(1200.0f, 1200.0f, 320.0f), FVector(0.7f, 0.7f, 3.6f),
-        FLinearColor(0.30f, 0.31f, 0.33f));
-    SpawnSign(TEXT("MIRA SQUARE"), FVector(1200.0f, 260.0f, 300.0f),
-        FRotator(0.0f, -90.0f, 0.0f), 100.0f, FLinearColor(0.75f, 0.78f, 0.8f));
-
-    // Stage 4: school landmark.
-    SpawnBuilding(FVector(1200.0f, -1500.0f, 0.0f), 1600.0f, 1250.0f,
-        FLinearColor(0.38f, 0.26f, 0.20f), Seed);
-    SpawnSign(TEXT("FOG TOWN SCHOOL"), FVector(1200.0f, -680.0f, 700.0f),
-        FRotator(0.0f, 90.0f, 0.0f), 120.0f, FLinearColor(0.85f, 0.80f, 0.65f));
-    // Playground swings (frames only).
-    for (int32 i = 0; i < 3; ++i)
+    // --- District 2: radio shop + train station ---
+    SpawnBuilding(FVector(DistrictX[1], -1500.0f, 0.0f), 1400.0f, 1100.0f, 900.0f,
+        FLinearColor(0.28f, 0.32f, 0.36f));
+    SpawnText(TEXT("RADIO REPAIR"), FVector(DistrictX[1], -2120.0f, 680.0f),
+        105.0f, FLinearColor(0.95f, 0.80f, 0.45f), 90.0f);
+    // Station: platform, canopy, rails running north-south, a dead train.
+    SpawnBox(FVector(DistrictX[1] + 2600.0f, 2600.0f, 60.0f),
+        FVector(26.0f, 9.0f, 1.2f), FLinearColor(0.32f, 0.32f, 0.31f), true);
+    for (int32 i = -2; i <= 2; ++i)
     {
-        const float X = 700.0f + i * 500.0f;
-        SpawnBox(FVector(X, -420.0f, 150.0f), FVector(0.12f, 0.12f, 3.0f),
-            FLinearColor(0.15f, 0.15f, 0.16f));
-        SpawnBox(FVector(X, -420.0f, 305.0f), FVector(3.2f, 0.12f, 0.12f),
-            FLinearColor(0.15f, 0.15f, 0.16f), false);
-        SpawnBox(FVector(X, -420.0f, 90.0f), FVector(0.9f, 0.35f, 0.08f),
-            FLinearColor(0.25f, 0.12f, 0.10f), false);
+        SpawnCylinder(FVector(DistrictX[1] + 2600.0f + i * 550.0f, 3000.0f, 300.0f),
+            FVector(0.22f, 0.22f, 6.0f), FLinearColor(0.20f, 0.21f, 0.22f), false);
+    }
+    SpawnBox(FVector(DistrictX[1] + 2600.0f, 3000.0f, 640.0f),
+        FVector(27.0f, 10.0f, 0.35f), FLinearColor(0.18f, 0.20f, 0.22f), false);
+    SpawnText(TEXT("FOG TOWN STATION"), FVector(DistrictX[1] + 2600.0f, 2050.0f, 560.0f),
+        100.0f, SignColor, 90.0f);
+    SpawnBox(FVector(DistrictX[1] + 2600.0f, 3600.0f, 8.0f),
+        FVector(80.0f, 0.35f, 0.16f), FLinearColor(0.45f, 0.46f, 0.48f), false);
+    SpawnBox(FVector(DistrictX[1] + 2600.0f, 3750.0f, 8.0f),
+        FVector(80.0f, 0.35f, 0.16f), FLinearColor(0.45f, 0.46f, 0.48f), false);
+    for (int32 Car = 0; Car < 3; ++Car)
+    {
+        SpawnBox(FVector(DistrictX[1] + 900.0f + Car * 1750.0f, 3675.0f, 230.0f),
+            FVector(16.5f, 3.1f, 3.6f), FLinearColor(0.22f, 0.26f, 0.30f), true);
+        SpawnBox(FVector(DistrictX[1] + 900.0f + Car * 1750.0f, 3675.0f, 430.0f),
+            FVector(16.5f, 3.2f, 0.4f), FLinearColor(0.15f, 0.16f, 0.18f), false);
     }
 
-    // Stage 5: Hotel Mira facade at the east end + final door.
-    SpawnBox(FVector(6750.0f, 0.0f, 950.0f), FVector(6.0f, 30.0f, 19.0f),
-        FLinearColor(0.23f, 0.19f, 0.17f));
-    for (int32 Floor = 0; Floor < 5; ++Floor)
+    // --- District 3: clinic + church ---
+    SpawnBuilding(FVector(DistrictX[2], 1600.0f, 0.0f), 1700.0f, 1300.0f, 1500.0f,
+        FLinearColor(0.62f, 0.63f, 0.60f));
+    SpawnText(TEXT("CLINIC"), FVector(DistrictX[2], 890.0f, 1180.0f), 130.0f,
+        FLinearColor(0.80f, 0.20f, 0.18f), -90.0f);
+    SpawnBox(FVector(DistrictX[2], 920.0f, 860.0f), FVector(0.35f, 0.18f, 3.4f),
+        FLinearColor(0.80f, 0.20f, 0.18f), false);
+    SpawnBox(FVector(DistrictX[2], 920.0f, 860.0f), FVector(2.2f, 0.18f, 0.35f),
+        FLinearColor(0.80f, 0.20f, 0.18f), false);
+    // Church with a tall tower and cross.
+    SpawnBuilding(FVector(DistrictX[2] + 3000.0f, -2400.0f, 0.0f),
+        1500.0f, 2200.0f, 1100.0f, FLinearColor(0.45f, 0.42f, 0.38f), false);
+    SpawnBox(FVector(DistrictX[2] + 3000.0f, -3600.0f, 1100.0f),
+        FVector(6.0f, 6.0f, 22.0f), FLinearColor(0.42f, 0.39f, 0.35f), true);
+    SpawnBox(FVector(DistrictX[2] + 3000.0f, -3600.0f, 2450.0f),
+        FVector(0.4f, 0.4f, 5.0f), FLinearColor(0.85f, 0.82f, 0.72f), false);
+    SpawnBox(FVector(DistrictX[2] + 3000.0f, -3600.0f, 2520.0f),
+        FVector(2.6f, 0.4f, 0.4f), FLinearColor(0.85f, 0.82f, 0.72f), false);
+    SpawnText(TEXT("CHAPEL OF THE FOG"), FVector(DistrictX[2] + 3000.0f, -1250.0f, 760.0f),
+        85.0f, SignColor, 90.0f);
+
+    // --- District 4: Mira Square + school + cemetery ---
+    SpawnBox(FVector(DistrictX[3], 0.0f, 14.0f), FVector(34.0f, 34.0f, 0.28f),
+        FLinearColor(0.34f, 0.34f, 0.33f), false);
+    SpawnCylinder(FVector(DistrictX[3], 0.0f, 90.0f), FVector(7.5f, 7.5f, 1.8f),
+        FLinearColor(0.40f, 0.41f, 0.42f), true);
+    SpawnCylinder(FVector(DistrictX[3], 0.0f, 320.0f), FVector(0.8f, 0.8f, 4.6f),
+        FLinearColor(0.38f, 0.39f, 0.40f), true);
+    SpawnBox(FVector(DistrictX[3], 0.0f, 640.0f), FVector(1.1f, 1.1f, 2.6f),
+        FLinearColor(0.30f, 0.31f, 0.34f), false);
+    SpawnText(TEXT("MIRA SQUARE"), FVector(DistrictX[3], -1850.0f, 420.0f),
+        110.0f, SignColor, 90.0f);
+    // School with playground swings.
+    SpawnBuilding(FVector(DistrictX[3] + 800.0f, 2600.0f, 0.0f),
+        2100.0f, 1300.0f, 1150.0f, FLinearColor(0.48f, 0.36f, 0.26f));
+    SpawnText(TEXT("SCHOOL"), FVector(DistrictX[3] + 800.0f, 1900.0f, 900.0f),
+        120.0f, SignColor, -90.0f);
+    for (int32 Swing = 0; Swing < 3; ++Swing)
     {
-        for (int32 Col = 0; Col < 6; ++Col)
+        const float Sx = DistrictX[3] - 500.0f + Swing * 500.0f;
+        SpawnBox(FVector(Sx, 1500.0f, 170.0f), FVector(0.16f, 0.16f, 3.4f),
+            FLinearColor(0.25f, 0.26f, 0.28f), false);
+        SpawnBox(FVector(Sx, 1500.0f, 90.0f), FVector(1.1f, 0.5f, 0.12f),
+            FLinearColor(0.30f, 0.20f, 0.14f), false);
+    }
+    // Cemetery: rows of crooked gravestones behind a low wall.
+    SpawnBox(FVector(DistrictX[3] - 3200.0f, -3200.0f, 55.0f),
+        FVector(30.0f, 0.5f, 1.1f), FLinearColor(0.28f, 0.28f, 0.27f), true);
+    for (int32 Row = 0; Row < 4; ++Row)
+    {
+        for (int32 Col = 0; Col < 7; ++Col)
         {
-            const bool bLitWindow = ((Floor * 6 + Col) % 7) == 0;
-            SpawnBox(FVector(6440.0f, -1250.0f + Col * 500.0f, 420.0f + Floor * 340.0f),
-                FVector(0.1f, 1.7f, 2.2f),
-                bLitWindow ? FLinearColor(0.95f, 0.72f, 0.38f) : FLinearColor(0.04f, 0.05f, 0.07f),
-                false);
+            const uint32 H = static_cast<uint32>(Row * 131 + Col * 17);
+            SpawnBox(FVector(DistrictX[3] - 4400.0f + Col * 400.0f,
+                    -3900.0f + Row * 450.0f, 65.0f),
+                FVector(0.85f, 0.22f, 1.3f), FLinearColor(0.44f, 0.45f, 0.46f),
+                false, FRotator(0.0f, static_cast<float>(H % 24) - 12.0f,
+                    static_cast<float>(H % 10) - 5.0f));
         }
     }
-    SpawnSign(TEXT("HOTEL  MIRA"), FVector(6420.0f, 0.0f, 1500.0f),
-        FRotator(0.0f, 180.0f, 0.0f), 190.0f, FLinearColor(0.85f, 0.62f, 0.3f));
-    SpawnBox(FVector(6300.0f, -420.0f, 260.0f), FVector(0.4f, 0.4f, 5.2f),
-        FLinearColor(0.12f, 0.11f, 0.10f));
-    SpawnBox(FVector(6300.0f, 420.0f, 260.0f), FVector(0.4f, 0.4f, 5.2f),
-        FLinearColor(0.12f, 0.11f, 0.10f));
+    SpawnText(TEXT("CEMETERY"), FVector(DistrictX[3] - 3200.0f, -3050.0f, 300.0f),
+        90.0f, SignColor, 90.0f);
 
-    AFogTownDoor* HotelDoor = GetWorld()->SpawnActor<AFogTownDoor>(
-        FVector(6400.0f, 0.0f, 0.0f), FRotator(0.0f, 90.0f, 0.0f));
-    if (HotelDoor)
-    {
-        HotelDoor->RequiredItemId = TEXT("Truth");
-        HotelDoor->LockedMessage = TEXT("The hotel door is locked from your side. Read the truth first.");
-        HotelDoor->OpenMessage = TEXT("Morning light. Real morning.");
-        HotelDoor->bWinOnOpen = true;
-        HotelDoor->DoorScale = FVector(3.2f, 0.3f, 4.6f);
-        HotelDoor->ApplyScale();
-    }
+    // --- District 5: Hotel Mira + lighthouse pier ---
+    SpawnBuilding(FVector(DistrictX[4] + 1800.0f, 0.0f, 0.0f),
+        1500.0f, 2600.0f, 2400.0f, FLinearColor(0.40f, 0.30f, 0.26f));
+    SpawnText(TEXT("HOTEL MIRA"), FVector(DistrictX[4] + 1000.0f, 0.0f, 2050.0f),
+        170.0f, FLinearColor(0.95f, 0.80f, 0.45f), 180.0f);
+    SpawnText(TEXT("ROOM 307"), FVector(DistrictX[4] + 1000.0f, 0.0f, 1720.0f),
+        90.0f, FLinearColor(0.80f, 0.30f, 0.25f), 180.0f);
+    // Lake pier + lighthouse in the south-east corner.
+    SpawnBox(FVector(23800.0f, -23800.0f, 25.0f), FVector(46.0f, 46.0f, 0.5f),
+        FLinearColor(0.10f, 0.16f, 0.20f), false); // dark lake water
+    SpawnBox(FVector(22500.0f, -22500.0f, 70.0f), FVector(20.0f, 3.4f, 0.7f),
+        DarkWood, true, FRotator(0.0f, -45.0f, 0.0f));
+    SpawnCylinder(FVector(24700.0f, -24700.0f, 800.0f), FVector(3.4f, 3.4f, 16.0f),
+        FLinearColor(0.72f, 0.70f, 0.66f), true);
+    SpawnCylinder(FVector(24700.0f, -24700.0f, 1150.0f), FVector(3.55f, 3.55f, 3.4f),
+        FLinearColor(0.70f, 0.22f, 0.18f), false);
+    SpawnCylinder(FVector(24700.0f, -24700.0f, 1680.0f), FVector(2.2f, 2.2f, 2.2f),
+        FLinearColor(1.0f, 0.88f, 0.55f), false);
+    SpawnText(TEXT("MIRA LIGHT"), FVector(24700.0f, -23800.0f, 1450.0f),
+        95.0f, SignColor, 90.0f);
 }
 
 void AFogTownLevelBuilder::BuildGameplay()
 {
-    GetWorld()->SpawnActor<APlayerStart>(FVector(-6800.0f, 0.0f, 180.0f),
-        FRotator(0.0f, 0.0f, 0.0f));
-
-    AFogTownCharacter* Player = Cast<AFogTownCharacter>(
-        UGameplayStatics::GetPlayerCharacter(this, 0));
-    if (Player)
+    // District fences with a single gate each on the main road.
+    for (int32 i = 0; i < 4; ++i)
     {
-        Player->SetActorLocation(FVector(-6800.0f, 0.0f, 200.0f), false, nullptr,
-            ETeleportType::TeleportPhysics);
-        if (AController* Controller = Player->GetController())
-        {
-            Controller->SetControlRotation(FRotator(-4.0f, 0.0f, 0.0f));
-        }
-        // Opening film: glide down the foggy main road to the town sign.
-        Player->StartCutscene(16.0f, TEXT("FOG TOWN"),
-            { TEXT("You came back to the town that raised you."),
-              TEXT("Nobody answered your letters. The fog answered instead."),
-              TEXT("Find the pieces of the past. Learn why you stayed."),
-              TEXT("STAGE 1 - THE ENTRANCE. Find a flashlight.") },
-            FVector(-7600.0f, -900.0f, 900.0f), FVector(-6400.0f, 0.0f, 320.0f),
-            FVector(-5600.0f, 0.0f, 220.0f));
+        SpawnFenceLine(FenceX[i], { 0.0f });
+    }
+    SpawnGate(FVector(FenceX[0], 0.0f, 0.0f), TEXT("Flashlight"),
+        EFogString::Gate1Locked, EFogString::Gate1Open, 2);
+    SpawnGate(FVector(FenceX[1], 0.0f, 0.0f), TEXT("ClinicKey"),
+        EFogString::Gate2Locked, EFogString::Gate2Open, 3);
+    SpawnGate(FVector(FenceX[2], 0.0f, 0.0f), TEXT("SchoolKey"),
+        EFogString::Gate3Locked, EFogString::Gate3Open, 4);
+    SpawnGate(FVector(FenceX[3], 0.0f, 0.0f), TEXT("HotelKey"),
+        EFogString::Gate4Locked, EFogString::Gate4Open, 5);
+
+    // --- Stage 1: entrance. Flashlight by the bakery. ---
+    SpawnPickup(FVector(-22800.0f, -820.0f, 0.0f), TEXT("Flashlight"),
+        EFogString::MsgFlashlight);
+    SpawnNote(FVector(-24600.0f, 700.0f, 0.0f),
+        EFogString::Note1Title, EFogString::Note1Body);
+    SpawnNote(FVector(-22400.0f, -900.0f, 0.0f),
+        EFogString::Note2Title, EFogString::Note2Body);
+    SpawnNote(FVector(-23100.0f, -1750.0f, 0.0f),
+        EFogString::Note3Title, EFogString::Note3Body);
+
+    // --- Stage 2: main street. Pistol + clinic key at the radio shop. ---
+    SpawnPickup(FVector(DistrictX[1] - 500.0f, -820.0f, 0.0f), TEXT("Pistol"),
+        EFogString::MsgPistol);
+    SpawnPickup(FVector(DistrictX[1] + 500.0f, -820.0f, 0.0f), TEXT("ClinicKey"),
+        EFogString::MsgClinicKey);
+    SpawnAmmo(FVector(DistrictX[1] + 2600.0f, 2350.0f, 0.0f), 6);
+    SpawnNote(FVector(DistrictX[1], -850.0f, 0.0f),
+        EFogString::Note4Title, EFogString::Note4Body);
+    SpawnNote(FVector(DistrictX[1] + 2600.0f, 2200.0f, 0.0f),
+        EFogString::Note5Title, EFogString::Note5Body);
+
+    // --- Stage 3: clinic. School key at the clinic entrance. ---
+    SpawnPickup(FVector(DistrictX[2], 820.0f, 0.0f), TEXT("SchoolKey"),
+        EFogString::MsgSchoolKey);
+    SpawnAmmo(FVector(DistrictX[2] + 3000.0f, -1050.0f, 0.0f), 6);
+    SpawnNote(FVector(DistrictX[2] - 700.0f, 850.0f, 0.0f),
+        EFogString::Note6Title, EFogString::Note6Body);
+    SpawnNote(FVector(DistrictX[2] + 700.0f, 850.0f, 0.0f),
+        EFogString::Note7Title, EFogString::Note7Body);
+    SpawnNote(FVector(DistrictX[2] + 300.0f, 850.0f, 0.0f),
+        EFogString::Note8Title, EFogString::Note8Body);
+    SpawnNote(FVector(DistrictX[2] + 3000.0f, -1000.0f, 0.0f),
+        EFogString::Note13Title, EFogString::Note13Body);
+
+    // --- Stage 4: square + school. Hotel key under the swings. ---
+    SpawnPickup(FVector(DistrictX[3], 1500.0f, 0.0f), TEXT("HotelKey"),
+        EFogString::MsgHotelKey);
+    SpawnAmmo(FVector(DistrictX[3] - 3200.0f, -2900.0f, 0.0f), 6);
+    SpawnNote(FVector(DistrictX[3] + 900.0f, -900.0f, 0.0f),
+        EFogString::Note9Title, EFogString::Note9Body);
+    SpawnNote(FVector(DistrictX[3] + 800.0f, 1800.0f, 0.0f),
+        EFogString::Note10Title, EFogString::Note10Body);
+    SpawnNote(FVector(DistrictX[3] + 1400.0f, 1800.0f, 0.0f),
+        EFogString::Note11Title, EFogString::Note11Body);
+    SpawnNote(FVector(DistrictX[3] - 3200.0f, -3600.0f, 0.0f),
+        EFogString::Note12Title, EFogString::Note12Body);
+
+    // --- Stage 5: hotel. Truth at the door, endings at door + shrine. ---
+    SpawnPickup(FVector(DistrictX[4] + 700.0f, 0.0f, 0.0f), TEXT("Truth"),
+        EFogString::MsgTruth);
+    SpawnAmmo(FVector(DistrictX[4] - 600.0f, 900.0f, 0.0f), 6);
+    SpawnNote(FVector(DistrictX[4] + 400.0f, -900.0f, 0.0f),
+        EFogString::Note14Title, EFogString::Note14Body);
+    SpawnNote(FVector(DistrictX[4] + 400.0f, 900.0f, 0.0f),
+        EFogString::Note15Title, EFogString::Note15Body);
+    SpawnNote(FVector(24200.0f, -24200.0f, 0.0f),
+        EFogString::Note16Title, EFogString::Note16Body);
+
+    // Hotel door (escape / truth ending) and cult shrine (replacement).
+    AFogTownDoor* HotelDoor = GetWorld()->SpawnActor<AFogTownDoor>(
+        FVector(DistrictX[4] + 1020.0f, 0.0f, 260.0f), FRotator::ZeroRotator);
+    if (HotelDoor)
+    {
+        HotelDoor->Configure(TEXT("Truth"), EFogString::HotelLocked,
+            EFogString::Gate1Open, 0, true, false);
+        HotelDoor->SetActorScale3D(FVector(0.5f, 3.2f, 5.2f));
+    }
+    // Shrine: stone altar with candles beside the hotel.
+    SpawnBox(FVector(DistrictX[4] + 700.0f, -1600.0f, 90.0f),
+        FVector(3.4f, 2.2f, 1.8f), FLinearColor(0.30f, 0.29f, 0.30f), true);
+    for (int32 i = 0; i < 5; ++i)
+    {
+        SpawnCylinder(FVector(DistrictX[4] + 580.0f + i * 60.0f, -1600.0f, 215.0f),
+            FVector(0.12f, 0.12f, 0.7f), FLinearColor(1.0f, 0.75f, 0.4f), false);
+    }
+    SpawnText(TEXT("KEEPERS OF THE FOG"), FVector(DistrictX[4] + 700.0f, -1850.0f, 420.0f),
+        80.0f, FLinearColor(0.85f, 0.30f, 0.25f), 90.0f);
+    AFogTownDoor* Shrine = GetWorld()->SpawnActor<AFogTownDoor>(
+        FVector(DistrictX[4] + 700.0f, -1600.0f, 200.0f), FRotator::ZeroRotator);
+    if (Shrine)
+    {
+        Shrine->Configure(TEXT("Truth"), EFogString::ShrineLocked,
+            EFogString::Gate1Open, 0, false, true);
+        Shrine->SetActorScale3D(FVector(3.6f, 2.4f, 3.2f));
     }
 
-    // ---- Stage 1: entrance. Flashlight by the wrecked car. ----
-    AFogTownPickup* Flashlight = GetWorld()->SpawnActor<AFogTownPickup>(
-        FVector(-6100.0f, 560.0f, 110.0f), FRotator::ZeroRotator);
-    if (Flashlight)
+    // --- Creatures: 20 total, patrolling their districts. ---
+    auto Patrol = [](float Cx, float Cy, float R)
     {
-        Flashlight->Type = EFogPickupType::Flashlight;
-        Flashlight->Title = TEXT("Flashlight");
-        Flashlight->CollectMessage = TEXT("Flashlight. Press F. Part 2: reach the east gate.");
-        Flashlight->SetGlowColor(FLinearColor(1.0f, 0.95f, 0.75f));
-    }
-    SpawnNote(FVector(-6500.0f, -560.0f, 110.0f), TEXT("Bus ticket, unused"),
-        TEXT("One way home. The driver would not look at the town sign."));
-    SpawnNote(FVector(-5200.0f, 620.0f, 110.0f), TEXT("Torn note"),
-        TEXT("Day 3. The fog does not lift. The radio screams before it comes."));
-
-    // ---- Stage 2: main street. Clinic key by the radio repair shop. ----
-    SpawnItem(FVector(-3000.0f, 620.0f, 110.0f), TEXT("ClinicKey"), TEXT("Clinic key"),
-        TEXT("Clinic key. Part 3: open the clinic district gate, east."),
-        FLinearColor(0.55f, 0.85f, 0.6f));
-    SpawnNote(FVector(-4200.0f, -620.0f, 110.0f), TEXT("Bakery receipt"),
-        TEXT("Two loaves, every morning, for a house with one chair. Mother never stopped."));
-    SpawnNote(FVector(-2600.0f, -620.0f, 110.0f), TEXT("Radio repair tag"),
-        TEXT("Static is not a fault. It is a warning. - R."));
-    SpawnCreature(FVector(-3600.0f, 0.0f, 180.0f),
-        { FVector(-4400.0f, 300.0f, 180.0f), FVector(-3600.0f, -300.0f, 180.0f),
-          FVector(-2700.0f, 300.0f, 180.0f), FVector(-3600.0f, 2400.0f - 300.0f, 180.0f) });
-
-    // ---- Stage 3: clinic. School key at the clinic entrance. ----
-    SpawnItem(FVector(-1200.0f, 560.0f, 110.0f), TEXT("SchoolKey"), TEXT("School key"),
-        TEXT("School key, from mother's locker. Part 3: open the school gate, east."),
-        FLinearColor(0.6f, 0.75f, 1.0f));
-    SpawnNote(FVector(-2000.0f, 620.0f, 110.0f), TEXT("Clinic log"),
-        TEXT("Fog sickness: patients hear static, then walk east. None walked back."));
-    SpawnNote(FVector(-500.0f, -620.0f, 110.0f), TEXT("Unsent letter"),
-        TEXT("Son, if the fog finds you, do not run from the radio. Listen to it."));
-    SpawnCreature(FVector(-1200.0f, -1200.0f, 180.0f),
-        { FVector(-2000.0f, -300.0f, 180.0f), FVector(-1200.0f, 300.0f, 180.0f),
-          FVector(-400.0f, -300.0f, 180.0f), FVector(-1200.0f, -2400.0f + 300.0f, 180.0f) });
-    SpawnCreature(FVector(-1800.0f, 2400.0f, 180.0f),
-        { FVector(-2200.0f, 2400.0f - 300.0f, 180.0f), FVector(-600.0f, 2400.0f + 300.0f, 180.0f) });
-
-    // ---- Stage 4: school. Hotel key in the playground. ----
-    SpawnItem(FVector(1200.0f, -420.0f, 110.0f), TEXT("HotelKey"), TEXT("Hotel key"),
-        TEXT("Hotel key, buried under the swings. Part 3: open the hotel gate, east."),
-        FLinearColor(1.0f, 0.75f, 0.35f));
-    SpawnNote(FVector(500.0f, 620.0f, 110.0f), TEXT("Square plaque"),
-        TEXT("Mira Square, named for the hotelier who fed the town one winter."));
-    SpawnNote(FVector(1900.0f, -620.0f, 110.0f), TEXT("Child's drawing"),
-        TEXT("A tall man made of fog holds our hands so we do not leave."));
-    SpawnCreature(FVector(1200.0f, 0.0f, 180.0f),
-        { FVector(400.0f, 300.0f, 180.0f), FVector(1200.0f, -300.0f, 180.0f),
-          FVector(2000.0f, 300.0f, 180.0f), FVector(1200.0f, 1200.0f, 180.0f) });
-    SpawnCreature(FVector(600.0f, -2400.0f, 180.0f),
-        { FVector(400.0f, -2400.0f + 300.0f, 180.0f), FVector(2000.0f, -2400.0f - 300.0f, 180.0f) });
-
-    // ---- Stage 5: hotel. Truth note before the final door. ----
-    AFogTownPickup* Truth = GetWorld()->SpawnActor<AFogTownPickup>(
-        FVector(5900.0f, 700.0f, 110.0f), FRotator::ZeroRotator);
-    if (Truth)
-    {
-        Truth->Type = EFogPickupType::Truth;
-        Truth->Title = TEXT("Hotel register, last page");
-        Truth->Body = TEXT("Guest: you. Checked in the year mother died. Never checked out. The fog is not the town. It is the staying.");
-        Truth->SetGlowColor(FLinearColor(1.0f, 0.9f, 0.6f));
-        Truth->SetActorScale3D(FVector(0.8f, 0.8f, 0.8f));
-    }
-    SpawnNote(FVector(3200.0f, 620.0f, 110.0f), TEXT("Hotel flyer"),
-        TEXT("HOTEL MIRA - rooms by the night. Checkout is whenever you forgive yourself."));
-    SpawnNote(FVector(4800.0f, -620.0f, 110.0f), TEXT("Last page"),
-        TEXT("If you read this, run. It is faster than your walk, slower than your fear."));
-    SpawnCreature(FVector(4200.0f, 0.0f, 180.0f),
-        { FVector(3000.0f, 300.0f, 180.0f), FVector(4200.0f, -300.0f, 180.0f),
-          FVector(5600.0f, 300.0f, 180.0f), FVector(4200.0f, 2400.0f - 300.0f, 180.0f) });
-    SpawnCreature(FVector(5400.0f, -1600.0f, 180.0f),
-        { FVector(4800.0f, -300.0f, 180.0f), FVector(6000.0f, -1600.0f, 180.0f),
-          FVector(5400.0f, -2400.0f + 300.0f, 180.0f) });
-    SpawnCreature(FVector(3600.0f, 2400.0f, 180.0f),
-        { FVector(3000.0f, 2400.0f - 300.0f, 180.0f), FVector(5600.0f, 2400.0f + 300.0f, 180.0f) });
+        return TArray<FVector>{
+            FVector(Cx - R, Cy - R, 120.0f), FVector(Cx + R, Cy - R, 120.0f),
+            FVector(Cx + R, Cy + R, 120.0f), FVector(Cx - R, Cy + R, 120.0f) };
+    };
+    // Stage 1: one distant shape near the gate.
+    SpawnEnemy(FVector(-18500.0f, 2600.0f, 0.0f), Patrol(-19500.0f, 2600.0f, 1600.0f));
+    // Stage 2: four around main street and the station.
+    SpawnEnemy(FVector(DistrictX[1] - 2600.0f, 1800.0f, 0.0f), Patrol(DistrictX[1] - 2600.0f, 1800.0f, 1800.0f));
+    SpawnEnemy(FVector(DistrictX[1] + 1500.0f, -2600.0f, 0.0f), Patrol(DistrictX[1] + 1500.0f, -2600.0f, 1800.0f));
+    SpawnEnemy(FVector(DistrictX[1] + 2600.0f, 4200.0f, 0.0f), Patrol(DistrictX[1] + 2600.0f, 4200.0f, 1500.0f));
+    SpawnEnemy(FVector(DistrictX[1] - 800.0f, -4200.0f, 0.0f), Patrol(DistrictX[1] - 800.0f, -4200.0f, 1700.0f));
+    // Stage 3: four around clinic and church.
+    SpawnEnemy(FVector(DistrictX[2] - 2400.0f, -1800.0f, 0.0f), Patrol(DistrictX[2] - 2400.0f, -1800.0f, 1800.0f));
+    SpawnEnemy(FVector(DistrictX[2] + 1800.0f, 2600.0f, 0.0f), Patrol(DistrictX[2] + 1800.0f, 2600.0f, 1700.0f));
+    SpawnEnemy(FVector(DistrictX[2] + 3000.0f, -4200.0f, 0.0f), Patrol(DistrictX[2] + 3000.0f, -4200.0f, 1500.0f));
+    SpawnEnemy(FVector(DistrictX[2] - 600.0f, 4800.0f, 0.0f), Patrol(DistrictX[2] - 600.0f, 4800.0f, 1700.0f));
+    // Stage 4: five around square, school and cemetery.
+    SpawnEnemy(FVector(DistrictX[3] - 2600.0f, 2400.0f, 0.0f), Patrol(DistrictX[3] - 2600.0f, 2400.0f, 1700.0f));
+    SpawnEnemy(FVector(DistrictX[3] + 2600.0f, -2400.0f, 0.0f), Patrol(DistrictX[3] + 2600.0f, -2400.0f, 1700.0f));
+    SpawnEnemy(FVector(DistrictX[3] + 800.0f, 4200.0f, 0.0f), Patrol(DistrictX[3] + 800.0f, 4200.0f, 1500.0f));
+    SpawnEnemy(FVector(DistrictX[3] - 3200.0f, -4600.0f, 0.0f), Patrol(DistrictX[3] - 3200.0f, -4600.0f, 1400.0f));
+    SpawnEnemy(FVector(DistrictX[3] + 3800.0f, 1200.0f, 0.0f), Patrol(DistrictX[3] + 3800.0f, 1200.0f, 1600.0f));
+    // Stage 5: six guarding the hotel, shrine and pier.
+    SpawnEnemy(FVector(DistrictX[4] - 2800.0f, 2200.0f, 0.0f), Patrol(DistrictX[4] - 2800.0f, 2200.0f, 1700.0f));
+    SpawnEnemy(FVector(DistrictX[4] - 1200.0f, -2800.0f, 0.0f), Patrol(DistrictX[4] - 1200.0f, -2800.0f, 1700.0f));
+    SpawnEnemy(FVector(DistrictX[4] + 600.0f, 2400.0f, 0.0f), Patrol(DistrictX[4] + 600.0f, 2400.0f, 1500.0f));
+    SpawnEnemy(FVector(DistrictX[4] + 2600.0f, -2200.0f, 0.0f), Patrol(DistrictX[4] + 2600.0f, -2200.0f, 1500.0f));
+    SpawnEnemy(FVector(23200.0f, -23200.0f, 0.0f), Patrol(23200.0f, -23200.0f, 1300.0f));
+    SpawnEnemy(FVector(DistrictX[4] + 3800.0f, 3200.0f, 0.0f), Patrol(DistrictX[4] + 3800.0f, 3200.0f, 1500.0f));
 }

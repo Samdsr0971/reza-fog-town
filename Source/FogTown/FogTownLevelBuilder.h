@@ -1,15 +1,17 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "FogTownStrings.h"
 #include "GameFramework/Actor.h"
 #include "FogTownLevelBuilder.generated.h"
 
-class UMaterialInstanceDynamic;
 class UStaticMesh;
+class UMaterialInterface;
 
-// Builds the whole Fog Town city procedurally at BeginPlay: a 6x6-block
-// foggy city with five districts/stages, so the game works on any empty
-// map with no editor-placed content.
+// Builds the whole Fog Town procedurally at BeginPlay on an empty map:
+// a ~550m x 550m (30 hectare) foggy city in five gated districts,
+// landmarks, creatures, pickups and story notes. No editor level work
+// is needed; press Play and the city appears.
 UCLASS()
 class FOGTOWN_API AFogTownLevelBuilder : public AActor
 {
@@ -17,27 +19,41 @@ class FOGTOWN_API AFogTownLevelBuilder : public AActor
 
 public:
     AFogTownLevelBuilder();
+
+protected:
     virtual void BeginPlay() override;
 
-private:
-    AActor* SpawnBox(const FVector& Location, const FVector& Scale, const FLinearColor& Color, bool bCollide = true);
-    void SpawnStreetlight(const FVector& Location, bool bLit, bool bRealLight);
-    void SpawnSign(const FString& Text, const FVector& Location, const FRotator& Rotation, float Size, const FLinearColor& Color);
-    void SpawnBuilding(const FVector& Center, float Footprint, float Height, const FLinearColor& Color, int32& Seed);
+    // Shared helpers -------------------------------------------------
+    UMaterialInterface* ColorMaterial(const FLinearColor& Color);
+    AActor* SpawnBox(const FVector& Location, const FVector& Scale,
+        const FLinearColor& Color, bool bCollide = true,
+        const FRotator& Rotation = FRotator::ZeroRotator);
+    AActor* SpawnCylinder(const FVector& Location, const FVector& Scale,
+        const FLinearColor& Color, bool bCollide = true);
+    void SpawnText(const FString& Text, const FVector& Location,
+        float WorldSize, const FLinearColor& Color, float Yaw = 180.0f);
+    void SpawnStreetlight(const FVector& Location, bool bLit);
     void SpawnCar(const FVector& Location, float Yaw, const FLinearColor& Color);
-    void SpawnFenceWithGate(float X, const FString& RequiredItemId, const FString& LockedMessage,
-        const FString& OpenMessage, int32 AdvancesToStage);
-    void SpawnNote(const FVector& Location, const FString& Title, const FString& Body);
-    void SpawnItem(const FVector& Location, const FString& ItemId, const FString& Title,
-        const FString& Message, const FLinearColor& GlowColor);
-    void SpawnCreature(const FVector& Location, const TArray<FVector>& Patrol);
+    void SpawnBuilding(const FVector& Center, float Width, float Depth,
+        float Height, const FLinearColor& Color, bool bWindows = true);
+    void SpawnFenceLine(float X, const TArray<float>& GateYs);
+    class AFogTownDoor* SpawnGate(const FVector& Location,
+        const FString& RequiredItem, EFogString LockedKey,
+        EFogString OpenedKey, int32 AdvanceToStage);
+    void SpawnPickup(const FVector& Location, const FString& ItemId,
+        EFogString MessageKey);
+    void SpawnNote(const FVector& Location, EFogString TitleKey, EFogString BodyKey);
+    void SpawnAmmo(const FVector& Location, int32 Amount);
+    void SpawnEnemy(const FVector& Location, const TArray<FVector>& Patrol);
+
     void BuildAtmosphere();
     void BuildCity();
     void BuildLandmarks();
     void BuildGameplay();
 
-    // Shared mesh/material caches keep actor and material counts sane.
     UStaticMesh* CubeMesh = nullptr;
-    TMap<FString, UMaterialInstanceDynamic*> MaterialCache;
-    bool bBuilt = false;
+    UStaticMesh* CylinderMesh = nullptr;
+    TMap<FString, UMaterialInterface*> MaterialCache;
+    int32 RealLightCount = 0;
+    int32 BuildingCount = 0;
 };
