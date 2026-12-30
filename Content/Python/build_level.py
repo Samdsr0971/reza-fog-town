@@ -18,7 +18,7 @@ editor = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
 world = editor.get_editor_world()
 
 start = unreal.EditorLevelLibrary.spawn_actor_from_class(
-    unreal.PlayerStart, unreal.Vector(-3400, 0, 160), unreal.Rotator(0, 0, 0))
+    unreal.PlayerStart, unreal.Vector(-25600, 0, 220), unreal.Rotator(0, 0, 0))
 start.set_actor_label("FogTown_PlayerStart")
 
 fog = unreal.EditorLevelLibrary.spawn_actor_from_class(
